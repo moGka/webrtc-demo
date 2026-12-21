@@ -1,0 +1,40 @@
+{
+  "name": "InkPad 批注平板",
+  "appid": "",
+  "description": "WebRTC DataChannel 无线手写板薄壳（uni-app + web-view）",
+  "versionName": "1.0.0",
+  "versionCode": "100",
+  "transformPx": false,
+  "vueVersion": "3",
+  "app-plus": {
+    "usingComponents": true,
+    "nvueStyleCompiler": "uni-app",
+    "compilerVersion": 3,
+    "splashscreen": {
+      "alwaysShowBeforeRender": true,
+      "waiting": false,
+      "autoclose": true,
+      "delay": 0
+    },
+    "screenOrientation": [
+      "landscape-primary",
+      "landscape-secondary",
+      "portrait-primary"
+    ],
+    "modules": {},
+    "distribute": {
+      "android": {
+        "usesCleartextTraffic": true,
+        "permissions": [
+          "<uses-permission android:name=\"android.permission.INTERNET\"/>",
+          "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>",
+          "<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\"/>",
+          "<uses-permission android:name=\"android.permission.CHANGE_WIFI_MULTICAST_STATE\"/>",
+          "<uses-permission android:name=\"android.permission.CAMERA\"/>",
+          "<uses-permission android:name=\"android.permission.WAKE_LOCK\"/>"
+        ]
+      },
+      "ios": {}
+    }
+  }
+}

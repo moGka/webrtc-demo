@@ -1,0 +1,27 @@
+{
+  "pages": [
+    {
+      "path": "pages/index/index",
+      "style": {
+        "navigationStyle": "custom",
+        "backgroundColor": "#0f172a"
+      }
+    },
+    {
+      "path": "pages/annotate/annotate",
+      "style": {
+        "navigationStyle": "custom",
+        "backgroundColor": "#0f172a",
+        "app-plus": {
+          "titleNView": false,
+          "bounce": "none",
+          "popGesture": "none"
+        }
+      }
+    }
+  ],
+  "globalStyle": {
+    "navigationStyle": "custom",
+    "backgroundColor": "#0f172a"
+  }
+}
