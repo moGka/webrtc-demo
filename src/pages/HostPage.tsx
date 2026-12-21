@@ -264,7 +264,7 @@ export function HostPage({ onBack }: HostPageProps) {
               interactive={hostDrawEnabled}
               toolMode={hostDrawEnabled ? hostTool : 'pan'}
               color="#2563eb"
-              width={5}
+              width={3.2}
               defaultFit="contain"
               onCommit={host.hostAddStroke}
             />

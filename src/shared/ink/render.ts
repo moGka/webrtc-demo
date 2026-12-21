@@ -2,8 +2,7 @@ import { getStroke } from 'perfect-freehand';
 import type { ImageSize, Point, Stroke, StrokeTool } from './schema';
 
 const MAX_CACHE_SIZE = 2000;
-const MAX_STAGE_TEXTURE_PX = 2600;
-const MAX_LIVE_TEXTURE_PX = 2000;
+const MAX_STAGE_TEXTURE_PX = 2000;
 const committedPathCache = new Map<string, Path2D>();
 
 export interface DirtyRect {
@@ -11,6 +10,35 @@ export interface DirtyRect {
   y: number;
   w: number;
   h: number;
+}
+
+/**
+ * Pure append-only diff helper for staticCanvas.
+ * Returns only the newly appended strokes (possibly `[]`), or `null` when a
+ * full redraw is required (undo / delete / clear / page switch / reorder).
+ */
+export function getAppendedStrokes(
+  prevIds: string[],
+  nextStrokes: Stroke[],
+): Stroke[] | null {
+  if (nextStrokes.length < prevIds.length) return null;
+  for (let i = 0; i < prevIds.length; i++) {
+    if (nextStrokes[i].id !== prevIds[i]) return null;
+  }
+  return nextStrokes.slice(prevIds.length);
+}
+
+/**
+ * Unified 1.0x paper-space backing store scale (<= 2000px max edge).
+ * Matches the 2000×1413 exam scan 1:1 while avoiding oversized Android GPU textures.
+ */
+export function computeStageCanvasScale(imageSize: ImageSize): number {
+  const maxDim = Math.max(imageSize.width, imageSize.height, 1);
+  return Math.max(0.5, Math.min(1, MAX_STAGE_TEXTURE_PX / maxDim));
+}
+
+export function computeLiveCanvasScale(imageSize: ImageSize): number {
+  return computeStageCanvasScale(imageSize);
 }
 
 /**
@@ -34,6 +62,11 @@ function strokeCacheKey(stroke: Stroke): string {
   return `${stroke.id}:${stroke.points.length}:${stroke.width}:${stroke.tool}`;
 }
 
+/**
+ * Generate a cached perfect-freehand Path2D tuned for crisp ballpoint / fountain pen
+ * feel on the 2000×1413 exam scan, with low streamline so pen-up stays tightly glued
+ * to the live stroke trajectory.
+ */
 export function buildStrokePath2D(stroke: Stroke, cacheable = true): Path2D {
   const key = strokeCacheKey(stroke);
   if (cacheable) {
@@ -44,17 +77,19 @@ export function buildStrokePath2D(stroke: Stroke, cacheable = true): Path2D {
   const isHighlighter = stroke.tool === 'highlighter';
   const outline = getStroke(stroke.points, {
     size: stroke.width,
-    thinning: isHighlighter ? 0 : 0.45,
-    smoothing: 0.55,
-    streamline: 0.5,
-    simulatePressure: stroke.points.every((p) => Math.abs(p[2] - 0.5) < 0.02),
+    thinning: isHighlighter ? 0 : 0.55,
+    smoothing: isHighlighter ? 0.5 : 0.4,
+    streamline: isHighlighter ? 0.35 : 0.22,
+    simulatePressure: isHighlighter
+      ? false
+      : stroke.points.every((p) => Math.abs(p[2] - 0.5) < 0.02),
     start: {
       cap: true,
-      taper: isHighlighter ? 0 : Math.min(stroke.width * 0.4, 4),
+      taper: 0,
     },
     end: {
       cap: true,
-      taper: isHighlighter ? 0 : Math.min(stroke.width * 0.4, 4),
+      taper: isHighlighter ? 0 : Math.min(stroke.width * 1.4, 6),
     },
   });
 
@@ -70,29 +105,6 @@ export function buildStrokePath2D(stroke: Stroke, cacheable = true): Path2D {
 
 export function clearStrokePathCache(): void {
   committedPathCache.clear();
-}
-
-/**
- * Paper-space backing store scale for static committed strokes (<= 2600px max edge).
- * For 2000×1413 scans this yields 1.3x (2600×1837), crisp on tablets with lower GPU cost.
- */
-export function computeStageCanvasScale(
-  imageSize: ImageSize,
-  rawDpr: number,
-): number {
-  const dpr = Math.min(Math.max(rawDpr || 1, 1.3), 2);
-  const maxDim = Math.max(imageSize.width, imageSize.height, 1);
-  const maxByTexture = MAX_STAGE_TEXTURE_PX / maxDim;
-  return Math.max(0.5, Math.min(dpr, maxByTexture));
-}
-
-/**
- * Paper-space backing store scale for live & predicted canvases (<= 2000px max edge).
- * Reduces live pixel count by ~61% vs 3200×2261 while staying crisp during active strokes.
- */
-export function computeLiveCanvasScale(imageSize: ImageSize): number {
-  const maxDim = Math.max(imageSize.width, imageSize.height, 1);
-  return Math.max(0.5, Math.min(1, MAX_LIVE_TEXTURE_PX / maxDim));
 }
 
 /**
@@ -124,14 +136,34 @@ export function clearStageCanvas(
   ctx.restore();
 }
 
+export function expandDirtyRect(
+  rect: DirtyRect | null,
+  pt: Point,
+  strokeWidth: number,
+): DirtyRect {
+  const pad = strokeWidth + 8;
+  const x0 = pt[0] - pad;
+  const y0 = pt[1] - pad;
+  const x1 = pt[0] + pad;
+  const y1 = pt[1] + pad;
+  if (!rect) {
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+  const minX = Math.min(rect.x, x0);
+  const minY = Math.min(rect.y, y0);
+  const maxX = Math.max(rect.x + rect.w, x1);
+  const maxY = Math.max(rect.y + rect.h, y1);
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
 function segmentLineWidth(width: number, pressure: number, tool: StrokeTool): number {
   if (tool === 'highlighter') return width;
   const p = Number.isFinite(pressure) && pressure > 0 ? Math.min(1, pressure) : 0.5;
-  return width * (0.55 + p * 0.7);
+  return Math.max(0.8, width * (0.45 + p * 0.55));
 }
 
 /**
- * O(1) incremental dot draw on pointerdown — avoids clearRect & perfect-freehand.
+ * O(1) incremental dot draw on pointerdown — avoids clearRect & keeps live ink instant.
  */
 export function drawIncrementalDot(
   ctx: CanvasRenderingContext2D,
@@ -146,15 +178,14 @@ export function drawIncrementalDot(
   ctx.globalAlpha = 1;
   ctx.fillStyle = color;
   ctx.beginPath();
-  ctx.arc(pt[0], pt[1], Math.max(0.5, r), 0, Math.PI * 2);
+  ctx.arc(pt[0], pt[1], Math.max(0.4, r), 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }
 
 /**
  * O(1) incremental quadratic Bézier segment draw on pointermove.
- * Opacity for highlighter is applied via CSS on the live canvas so overlapping
- * segments never double-darken during a stroke.
+ * Closely matches perfect-freehand width so live-to-static promotion is seamless.
  */
 export function drawIncrementalSegment(
   ctx: CanvasRenderingContext2D,
@@ -174,7 +205,7 @@ export function drawIncrementalSegment(
   ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = 1;
   ctx.strokeStyle = color;
-  ctx.lineWidth = Math.max(1, segmentLineWidth(width, (prev[2] + curr[2]) * 0.5, tool));
+  ctx.lineWidth = segmentLineWidth(width, (prev[2] + curr[2]) * 0.5, tool);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.beginPath();
@@ -185,51 +216,63 @@ export function drawIncrementalSegment(
 }
 
 /**
- * Draw predicted stylus tip points onto the lightweight prediction overlay canvas
- * and return the dirty bounding box so next frame clears only that small rect.
+ * Draw the final half-segment from mid(prev, last) to last on pen-up.
  */
-export function drawPredictedTail(
+export function drawStrokeClosingCap(
   ctx: CanvasRenderingContext2D,
-  anchor: Point,
-  predictedPoints: Point[],
+  prev: Point,
+  last: Point,
   width: number,
   color: string,
   tool: StrokeTool,
-): DirtyRect | null {
-  if (predictedPoints.length === 0) return null;
-  const lineW = Math.max(1, segmentLineWidth(width, anchor[2], tool));
-  const pad = lineW + 6;
-
-  let minX = anchor[0];
-  let maxX = anchor[0];
-  let minY = anchor[1];
-  let maxY = anchor[1];
+): void {
+  const midX = (prev[0] + last[0]) * 0.5;
+  const midY = (prev[1] + last[1]) * 0.5;
 
   ctx.save();
   ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = 1;
   ctx.strokeStyle = color;
-  ctx.lineWidth = lineW;
+  ctx.lineWidth = segmentLineWidth(width, (prev[2] + last[2]) * 0.5, tool);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.beginPath();
-  ctx.moveTo(anchor[0], anchor[1]);
-  for (const pt of predictedPoints) {
-    ctx.lineTo(pt[0], pt[1]);
-    if (pt[0] < minX) minX = pt[0];
-    if (pt[0] > maxX) maxX = pt[0];
-    if (pt[1] < minY) minY = pt[1];
-    if (pt[1] > maxY) maxY = pt[1];
-  }
+  ctx.moveTo(midX, midY);
+  ctx.lineTo(last[0], last[1]);
   ctx.stroke();
   ctx.restore();
+}
 
-  return {
-    x: minX - pad,
-    y: minY - pad,
-    w: maxX - minX + pad * 2,
-    h: maxY - minY + pad * 2,
-  };
+/**
+ * Render a finished stroke using cached native-Path2D perfect-freehand outline.
+ * Called ONLY once per newly committed stroke on pen-up (append-only, zero full-page redraw).
+ */
+export function drawSmoothStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: Stroke,
+  cacheable = true,
+): void {
+  if (stroke.points.length === 0) return;
+  const path = buildStrokePath2D(stroke, cacheable);
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = stroke.tool === 'highlighter' ? 0.34 : 1;
+  ctx.fillStyle = stroke.color;
+  ctx.fill(path);
+  ctx.restore();
+}
+
+/**
+ * Append a single newly committed stroke onto staticCanvas without clearing existing ink.
+ */
+export function appendSingleStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: Stroke,
+  imageSize: ImageSize,
+  canvasScale: number,
+): void {
+  ensureStageCanvasSize(ctx, imageSize, canvasScale);
+  drawSmoothStroke(ctx, stroke, true);
 }
 
 function drawStrokesByOrder(
@@ -237,29 +280,11 @@ function drawStrokesByOrder(
   strokes: Stroke[],
   cacheable: boolean,
 ): void {
-  // Highlighters first with multiply so printed exam text stays crisp underneath
-  const highlighters = strokes.filter((s) => s.tool === 'highlighter');
-  if (highlighters.length > 0) {
-    ctx.save();
-    ctx.globalCompositeOperation = 'multiply';
-    ctx.globalAlpha = 0.38;
-    for (const s of highlighters) {
-      ctx.fillStyle = s.color;
-      ctx.fill(buildStrokePath2D(s, cacheable));
-    }
-    ctx.restore();
+  for (const s of strokes) {
+    if (s.tool === 'highlighter') drawSmoothStroke(ctx, s, cacheable);
   }
-
-  const pens = strokes.filter((s) => s.tool === 'pen');
-  if (pens.length > 0) {
-    ctx.save();
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = 1;
-    for (const s of pens) {
-      ctx.fillStyle = s.color;
-      ctx.fill(buildStrokePath2D(s, cacheable));
-    }
-    ctx.restore();
+  for (const s of strokes) {
+    if (s.tool === 'pen') drawSmoothStroke(ctx, s, cacheable);
   }
 }
 

@@ -17,9 +17,9 @@ const PHASE_LABELS: Record<string, string> = {
 };
 
 const WIDTH_PRESETS = [
-  { label: '细', value: 4 },
-  { label: '中', value: 7 },
-  { label: '粗', value: 12 },
+  { label: '细', value: 2.2 },
+  { label: '中', value: 3.2 },
+  { label: '粗', value: 5.2 },
 ];
 
 interface PadPageProps {
@@ -31,7 +31,7 @@ export function PadPage({ onBack }: PadPageProps) {
   const viewportRef = useRef<InkViewportHandle | null>(null);
   const [toolMode, setToolMode] = useState<ActiveToolMode>('pen');
   const [color, setColor] = useState('#dc2626');
-  const [width, setWidth] = useState(7);
+  const [width, setWidth] = useState(3.2);
   const [penOnly, setPenOnly] = useState(false);
   const [penDetected, setPenDetected] = useState(false);
   const [showOverlays, setShowOverlays] = useState(true);

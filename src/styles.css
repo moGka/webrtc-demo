@@ -561,15 +561,6 @@ select {
   pointer-events: none;
 }
 
-.ink-static-canvas {
-  mix-blend-mode: multiply;
-}
-
-.ink-live-canvas {
-  /* Intentionally no mix-blend-mode so Android WebView composites strokes fast */
-  mix-blend-mode: normal;
-}
-
 .ink-paper-img {
   display: block;
   width: 100%;

@@ -11,13 +11,15 @@ import {
 import { isLikelyPalmContact, isTouchBlockedByPen } from './inputGuard';
 import {
   type DirtyRect,
+  appendSingleStroke,
   clearStageCanvas,
-  computeLiveCanvasScale,
   computeStageCanvasScale,
   drawIncrementalDot,
   drawIncrementalSegment,
-  drawPredictedTail,
+  drawStrokeClosingCap,
   ensureStageCanvasSize,
+  expandDirtyRect,
+  getAppendedStrokes,
   renderCommittedLayer,
   renderLiveLayer,
 } from './render';
@@ -68,14 +70,6 @@ function getCoalescedPoints(e: PointerEvent): PointerEvent[] {
   return [e];
 }
 
-function getPredictedPoints(e: PointerEvent): PointerEvent[] {
-  if (typeof e.getPredictedEvents === 'function') {
-    const list = e.getPredictedEvents();
-    if (list && list.length > 0) return list;
-  }
-  return [];
-}
-
 export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>(
   function InkViewport(
     {
@@ -105,9 +99,9 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
     const zoomBadgeRef = useRef<HTMLDivElement | null>(null);
     const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
-    const predictedCanvasRef = useRef<HTMLCanvasElement | null>(null);
-    const predictedDirtyRectRef = useRef<DirtyRect | null>(null);
 
+    // Cached container origin to avoid forced layout reflows inside pointermove loops
+    const rectRef = useRef({ left: 0, top: 0 });
     const viewportRef = useRef<ViewportTransform>({
       scale: 0.6,
       panX: 20,
@@ -117,6 +111,11 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
     const imageSizeRef = useRef(imageSize);
     imageSizeRef.current = imageSize;
     const lastFittedSizeRef = useRef<ImageSize | null>(null);
+
+    // Append-only tracking for staticCanvas (zero full-page redraw on pen-up!)
+    const renderedIdsRef = useRef<string[]>([]);
+    const renderedSizeRef = useRef<ImageSize | null>(null);
+    const liveDirtyRectRef = useRef<DirtyRect | null>(null);
 
     // Active local stroke drawing state
     const activeStrokeRef = useRef<{
@@ -154,6 +153,13 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       centerX: number;
       centerY: number;
     } | null>(null);
+
+    const refreshRect = useCallback(() => {
+      const el = containerRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      rectRef.current = { left: r.left, top: r.top };
+    }, []);
 
     // Update unified GPU stage transform directly without React re-renders or canvas redraws
     const applyViewport = useCallback((nextVp: ViewportTransform) => {
@@ -210,12 +216,13 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       };
     }, []);
 
-    // Track container size and auto-fit when logical image size changes
+    // Track container size, cached rect, and auto-fit when logical image size changes
     useEffect(() => {
       const el = containerRef.current;
       if (!el) return;
       const update = () => {
         const rect = el.getBoundingClientRect();
+        rectRef.current = { left: rect.left, top: rect.top };
         if (rect.width > 0 && rect.height > 0) {
           sizeRef.current = { width: rect.width, height: rect.height };
           const lastFitted = lastFittedSizeRef.current;
@@ -241,49 +248,72 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       update();
       const ro = new ResizeObserver(update);
       ro.observe(el);
-      return () => ro.disconnect();
-    }, [applyViewport, defaultFit, imageSize]);
+      window.addEventListener('resize', refreshRect);
+      window.addEventListener('scroll', refreshRect, true);
+      return () => {
+        ro.disconnect();
+        window.removeEventListener('resize', refreshRect);
+        window.removeEventListener('scroll', refreshRect, true);
+      };
+    }, [applyViewport, defaultFit, imageSize, refreshRect]);
 
-    const clearPredictedLayer = useCallback(() => {
-      const canvas = predictedCanvasRef.current;
-      const dirty = predictedDirtyRectRef.current;
-      if (!canvas || !dirty) return;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        const liveScale = computeLiveCanvasScale(imageSizeRef.current);
-        ensureStageCanvasSize(ctx, imageSizeRef.current, liveScale);
-        ctx.clearRect(dirty.x, dirty.y, dirty.w, dirty.h);
-      }
-      predictedDirtyRectRef.current = null;
-    }, []);
-
-    const resetLiveCanvas = useCallback(() => {
-      clearPredictedLayer();
+    const clearLiveDirtyRect = useCallback(() => {
       const canvas = liveCanvasRef.current;
       if (!canvas) return;
       canvas.style.opacity = '1';
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       const imgSize = imageSizeRef.current;
-      const liveScale = computeLiveCanvasScale(imgSize);
+      const scale = computeStageCanvasScale(imgSize);
       if (remoteLiveRef.current.length > 0) {
-        renderLiveLayer(ctx, remoteLiveRef.current, imgSize, liveScale);
+        renderLiveLayer(ctx, remoteLiveRef.current, imgSize, scale);
+      } else if (liveDirtyRectRef.current) {
+        ensureStageCanvasSize(ctx, imgSize, scale);
+        const d = liveDirtyRectRef.current;
+        ctx.clearRect(d.x, d.y, d.w, d.h);
       } else {
-        clearStageCanvas(ctx, imgSize, liveScale);
+        clearStageCanvas(ctx, imgSize, scale);
       }
-    }, [clearPredictedLayer]);
+      liveDirtyRectRef.current = null;
+    }, []);
 
-    // Draw static committed strokes in paper space (no redraw on pan/zoom!)
+    // Append-only staticCanvas sync: ZERO full-page redraw when appending committed strokes!
     useEffect(() => {
       const canvas = staticCanvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-      const canvasScale = computeStageCanvasScale(
-        imageSize,
-        window.devicePixelRatio || 1,
-      );
-      renderCommittedLayer(ctx, strokes, imageSize, canvasScale);
+      const scale = computeStageCanvasScale(imageSize);
+
+      const sizeChanged =
+        !renderedSizeRef.current ||
+        renderedSizeRef.current.width !== imageSize.width ||
+        renderedSizeRef.current.height !== imageSize.height;
+
+      if (sizeChanged) {
+        renderedSizeRef.current = { width: imageSize.width, height: imageSize.height };
+        renderCommittedLayer(ctx, strokes, imageSize, scale);
+        renderedIdsRef.current = strokes.map((s) => s.id);
+        return;
+      }
+
+      const appended = getAppendedStrokes(renderedIdsRef.current, strokes);
+      if (appended === null) {
+        // Undo / delete / clear / snapshot replacement -> full redraw
+        renderCommittedLayer(ctx, strokes, imageSize, scale);
+        renderedIdsRef.current = strokes.map((s) => s.id);
+        return;
+      }
+
+      if (appended.length === 0) {
+        // Already painted synchronously in finishPointer — 0ms no-op!
+        return;
+      }
+
+      for (const s of appended) {
+        appendSingleStroke(ctx, s, imageSize, scale);
+      }
+      renderedIdsRef.current = strokes.map((s) => s.id);
     }, [strokes, imageSize]);
 
     // Render remote live strokes on Host (ignored while drawing a local stroke incrementally)
@@ -294,21 +324,16 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       canvas.style.opacity = '1';
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-      const liveScale = computeLiveCanvasScale(imageSize);
-      renderLiveLayer(ctx, remoteLiveStrokes, imageSize, liveScale);
+      renderLiveLayer(
+        ctx,
+        remoteLiveStrokes,
+        imageSize,
+        computeStageCanvasScale(imageSize),
+      );
+      liveDirtyRectRef.current = null;
     }, [remoteLiveStrokes, imageSize]);
 
-    // Initialize predicted canvas size cleanly whenever imageSize changes
-    useEffect(() => {
-      const canvas = predictedCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      clearStageCanvas(ctx, imageSize, computeLiveCanvasScale(imageSize));
-      predictedDirtyRectRef.current = null;
-    }, [imageSize]);
-
-    // Decoupled network-only throttle for DataChannel stroke:live batches
+    // Decoupled network-only throttle for DataChannel stroke:live batches (~35Hz)
     const scheduleLiveNetworkFlush = useCallback(() => {
       if (liveNetRafRef.current !== null || !onLive) return;
       liveNetRafRef.current = window.requestAnimationFrame(() => {
@@ -316,7 +341,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         const active = activeStrokeRef.current;
         if (!active || active.unsentPoints.length === 0) return;
         const now = performance.now();
-        if (now - lastLiveEmitAtRef.current < 16) {
+        if (now - lastLiveEmitAtRef.current < 28) {
           scheduleLiveNetworkFlush();
           return;
         }
@@ -343,11 +368,11 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       };
     }, []);
 
-    const getLocalPos = (clientX: number, clientY: number) => {
-      const rect = containerRef.current?.getBoundingClientRect();
-      if (!rect) return { x: 0, y: 0 };
-      return { x: clientX - rect.left, y: clientY - rect.top };
-    };
+    // Pure arithmetic using cached rectRef — zero forced layout reflows!
+    const getLocalPos = (clientX: number, clientY: number) => ({
+      x: clientX - rectRef.current.left,
+      y: clientY - rectRef.current.top,
+    });
 
     const eraseAtClientPos = (clientX: number, clientY: number) => {
       const local = getLocalPos(clientX, clientY);
@@ -374,6 +399,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
     };
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      refreshRect();
       const native = e.nativeEvent;
       const now = Date.now();
       const local = getLocalPos(native.clientX, native.clientY);
@@ -392,10 +418,9 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         touchPointersRef.current.clear();
         if (activeStrokeRef.current && activeStrokeRef.current.pointerType !== 'pen') {
           activeStrokeRef.current = null;
-          resetLiveCanvas();
+          clearLiveDirtyRect();
         }
       } else if (native.pointerType === 'touch') {
-        // Strict palm rejection while stylus is active, hovering, or within cooldown
         if (
           isTouchBlockedByPen(
             now,
@@ -420,7 +445,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
             activeStrokeRef.current.pointerType === 'touch'
           ) {
             activeStrokeRef.current = null;
-            resetLiveCanvas();
+            clearLiveDirtyRect();
           }
           const pts = Array.from(touchPointersRef.current.values());
           pinchRef.current = {
@@ -461,12 +486,10 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         return;
       }
 
-      // Enforce penOnly for drawing/erasing
       if (penOnly && native.pointerType !== 'pen') {
         return;
       }
 
-      // Only draw on primary button press for mouse
       if (native.pointerType === 'mouse' && (native.buttons & 1) === 0) {
         return;
       }
@@ -484,7 +507,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       const img = screenToImage(local.x, local.y, viewportRef.current);
       const firstPt = roundPoint(img.x, img.y, native.pressure);
       const strokeWidth =
-        toolMode === 'highlighter' ? Math.max(width * 3.8, 28) : width;
+        toolMode === 'highlighter' ? Math.max(width * 5.5, 22) : width;
       const stroke: Stroke = {
         id: safeRandomUUID(),
         submissionId,
@@ -502,24 +525,22 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         unsentPoints: [firstPt],
         seq: 0,
       };
+      liveDirtyRectRef.current = expandDirtyRect(null, firstPt, strokeWidth);
       lastLiveEmitAtRef.current = 0;
 
-      // Synchronous O(1) initial dot on lightweight 1x live canvas (no mix-blend-mode)
+      // Synchronous O(1) dot on 1x liveCanvas (no mix-blend-mode, no full-page clear!)
       const liveCanvas = liveCanvasRef.current;
-      const predCanvas = predictedCanvasRef.current;
-      const opacity = stroke.tool === 'highlighter' ? '0.38' : '1';
       if (liveCanvas) {
-        liveCanvas.style.opacity = opacity;
+        liveCanvas.style.opacity = stroke.tool === 'highlighter' ? '0.34' : '1';
         const ctx = liveCanvas.getContext('2d');
         if (ctx) {
-          const liveScale = computeLiveCanvasScale(imageSizeRef.current);
-          clearStageCanvas(ctx, imageSizeRef.current, liveScale);
+          ensureStageCanvasSize(
+            ctx,
+            imageSizeRef.current,
+            computeStageCanvasScale(imageSizeRef.current),
+          );
           drawIncrementalDot(ctx, firstPt, stroke.width, stroke.color, stroke.tool);
         }
-      }
-      if (predCanvas) {
-        predCanvas.style.opacity = opacity;
-        clearPredictedLayer();
       }
 
       scheduleLiveNetworkFlush();
@@ -601,16 +622,19 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       const liveCanvas = liveCanvasRef.current;
       const liveCtx = liveCanvas?.getContext('2d') ?? null;
       const imgSize = imageSizeRef.current;
-      const liveScale = computeLiveCanvasScale(imgSize);
+      const scale = computeStageCanvasScale(imgSize);
       if (liveCtx) {
-        ensureStageCanvasSize(liveCtx, imgSize, liveScale);
+        ensureStageCanvasSize(liveCtx, imgSize, scale);
       }
 
       const events = getCoalescedPoints(native);
       const pts = active.stroke.points;
+      const vp = viewportRef.current;
+      let dirty = liveDirtyRectRef.current;
+
       for (const ev of events) {
         const p = getLocalPos(ev.clientX, ev.clientY);
-        const img = screenToImage(p.x, p.y, viewportRef.current);
+        const img = screenToImage(p.x, p.y, vp);
         const pt = roundPoint(img.x, img.y, ev.pressure);
         const last = pts[pts.length - 1];
         if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.8) {
@@ -620,8 +644,8 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         const prev = pts[pts.length - 1];
         pts.push(pt);
         active.unsentPoints.push(pt);
+        dirty = expandDirtyRect(dirty, pt, active.stroke.width);
 
-        // Synchronous O(1) incremental quadratic Bézier draw — zero clearRect, zero perfect-freehand!
         if (liveCtx) {
           drawIncrementalSegment(
             liveCtx,
@@ -634,29 +658,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
           );
         }
       }
-
-      // Draw native browser predicted stylus tip into dedicated dirty-rect layer
-      clearPredictedLayer();
-      const predEvents = getPredictedPoints(native);
-      if (predEvents.length > 0 && predictedCanvasRef.current && pts.length > 0) {
-        const predCtx = predictedCanvasRef.current.getContext('2d');
-        if (predCtx) {
-          ensureStageCanvasSize(predCtx, imgSize, liveScale);
-          const predictedPts: Point[] = predEvents.map((ev) => {
-            const p = getLocalPos(ev.clientX, ev.clientY);
-            const img = screenToImage(p.x, p.y, viewportRef.current);
-            return roundPoint(img.x, img.y, ev.pressure);
-          });
-          predictedDirtyRectRef.current = drawPredictedTail(
-            predCtx,
-            pts[pts.length - 1],
-            predictedPts,
-            active.stroke.width,
-            active.stroke.color,
-            active.stroke.tool,
-          );
-        }
-      }
+      liveDirtyRectRef.current = dirty;
 
       scheduleLiveNetworkFlush();
     };
@@ -689,8 +691,28 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         liveNetRafRef.current = null;
       }
 
+      const imgSize = imageSizeRef.current;
+      const scale = computeStageCanvasScale(imgSize);
+      const pts = active.stroke.points;
+
+      // Close the live tail smoothly before promoting to staticCanvas
+      if (pts.length >= 2 && liveCanvasRef.current) {
+        const liveCtx = liveCanvasRef.current.getContext('2d');
+        if (liveCtx) {
+          ensureStageCanvasSize(liveCtx, imgSize, scale);
+          drawStrokeClosingCap(
+            liveCtx,
+            pts[pts.length - 2],
+            pts[pts.length - 1],
+            active.stroke.width,
+            active.stroke.color,
+            active.stroke.tool,
+          );
+        }
+      }
+
       // Guard against overly huge single strokes (> 1200 pts) by simple stride downsampling
-      let finalPoints = active.stroke.points;
+      let finalPoints = pts;
       if (finalPoints.length > 1200) {
         const step = Math.ceil(finalPoints.length / 900);
         const compact: Point[] = [];
@@ -706,7 +728,19 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         ...active.stroke,
         points: finalPoints,
       };
-      resetLiveCanvas();
+
+      // Synchronously append ONLY this 1 stroke to staticCanvas BEFORE clearing live dirty rect:
+      // ZERO blink, ZERO shape jump, ZERO full-page redraw!
+      if (staticCanvasRef.current) {
+        const staticCtx = staticCanvasRef.current.getContext('2d');
+        if (staticCtx) {
+          appendSingleStroke(staticCtx, committed, imgSize, scale);
+          renderedIdsRef.current = [...renderedIdsRef.current, committed.id];
+          renderedSizeRef.current = { width: imgSize.width, height: imgSize.height };
+        }
+      }
+
+      clearLiveDirtyRect();
       onCommit?.(committed);
     };
 
@@ -714,6 +748,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
       const vp = viewportRef.current;
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
+        refreshRect();
         const local = getLocalPos(e.clientX, e.clientY);
         const factor = e.deltaY < 0 ? 1.12 : 0.89;
         applyViewport(zoomAtPoint(vp, vp.scale * factor, local.x, local.y));
@@ -748,7 +783,7 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       >
-        {/* Unified GPU-composited stage: image + AI overlays + static canvas + fast 1x live & predicted canvases */}
+        {/* Unified GPU-composited stage: image + AI overlays + 2 lightweight 1x canvases (no mix-blend-mode!) */}
         <div
           ref={stageRef}
           className="ink-paper-layer"
@@ -783,9 +818,8 @@ export const InkViewport = React.forwardRef<InkViewportHandle, InkViewportProps>
               </div>
             ))}
 
-          <canvas ref={staticCanvasRef} className="ink-stage-canvas ink-static-canvas" />
-          <canvas ref={liveCanvasRef} className="ink-stage-canvas ink-live-canvas" />
-          <canvas ref={predictedCanvasRef} className="ink-stage-canvas ink-live-canvas" />
+          <canvas ref={staticCanvasRef} className="ink-stage-canvas" />
+          <canvas ref={liveCanvasRef} className="ink-stage-canvas" />
         </div>
 
         <div ref={zoomBadgeRef} className="ink-zoom-badge">
